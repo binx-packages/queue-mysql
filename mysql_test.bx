@@ -1,0 +1,381 @@
+/*
+  The MySQL store against a real server (./test.sh starts it): the same
+  checks as every store, two programs' workers on one table, a worker
+  woken at once, jobs pushed in your transaction, and the failures a
+  server can give. Each test uses queues of its own, so they run at the
+  same time.
+*/
+
+import mysql
+import queue
+import queue_mysql
+import time
+
+// The test server's certificate is one MySQL made for itself, for no
+// name: the tests talk to it in the clear, on 127.0.0.1.
+let URL = "mysql://binx:secret@127.0.0.1:53406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"
+let ROOT = "mysql://root:root@127.0.0.1:53406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"
+
+fn closed(s: queue.Store) {
+  let close = s.close
+  close()
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Forbidden -> "Forbidden"
+    Unavailable -> "Unavailable"
+    _ -> "other: {e.message}"
+  }
+}
+
+// Waits up to 10 s for a job to reach `state`.
+fn reaches(s: queue.Store, id: Int, state: String) -> Bool! {
+  let until = time.now_ms() + 10_000
+  while time.now_ms() < until {
+    if (queue.find(s, id)? ?? panic("job {id} gone")).state == state {
+      return true
+    }
+    time.sleep(10)
+  }
+  false
+}
+
+// ================================================================ every store's checks
+
+/*
+  On a pool, then on one connection that isn't a pool. One after the
+  other, in one test: rescue takes back every stuck job of the table, so
+  two checks at once would rescue each other's.
+*/
+fn test_the_mysql_store() -> ! {
+  let s = queue_mysql.on_mysql(URL)?
+  assert_eq(s.name, "mysql")
+  queue.check_store(s)?
+  closed(s)
+
+  let db = mysql.connect(URL)?
+  queue_mysql.install(db)?
+  queue.check_store(queue_mysql.store(db))?
+  db.close()
+}
+
+// ================================================================ workers
+
+// Records each payload once, in a table whose key refuses a second time.
+fn record_once(j: queue.Job) -> ! {
+  let db = mysql.connect(URL)?
+  let _ = db.exec("insert into ran_once (payload) values (?)", [j.payload]) catch e {
+    db.close()
+    return Failed("ran twice: {j.payload} ({e.message})")
+  }
+  db.close()
+}
+
+// Two stores (as two programs would have), three workers each: every job
+// runs once, none waiting on another's lock (SKIP LOCKED).
+fn test_two_workers_never_run_the_same_job() -> ! {
+  let db = mysql.connect(URL)?
+  let _ = db.run("create table if not exists ran_once (payload varchar(64) primary key)")?
+  let _ = db.run("delete from ran_once")?
+  db.close()
+
+  let s1 = queue_mysql.on_mysql(URL)?
+  let s2 = queue_mysql.on_mysql(URL)?
+  for i in 0..60 {
+    let _ = queue.push(s1, queue.job("once", "job {i}").on_queue("two-workers").tries(1))?
+  }
+  let a = queue.worker(s1).handle("once", record_once).serve("two-workers", 3).poll_every(20).start()?
+  let b = queue.worker(s2).handle("once", record_once).serve("two-workers", 3).poll_every(20).start()?
+
+  let until = time.now_ms() + 30_000
+  var done = 0
+  while done < 60 and time.now_ms() < until {
+    time.sleep(50)
+    done = (queue.counts(s1)?)["two-workers/done"] ?? 0
+  }
+  a.stop()
+  b.stop()
+  assert_eq(done, 60)
+  assert_eq((queue.counts(s1)?)["two-workers/dead"] ?? 0, 0)
+  let check = mysql.connect(URL)?
+  assert_eq(check.one("select count(*) as n from ran_once", [])?.int("n") ?? 0, 60)
+  check.close()
+  closed(s1)
+  closed(s2)
+}
+
+// A worker hears of a job pushed through its store at once: with a poll
+// every 60 seconds, it still runs within moments.
+fn test_a_worker_is_woken_when_a_job_is_pushed() -> ! {
+  let s = queue_mysql.on_mysql(URL)?
+  let r = queue.worker(s).handle("ok", fn(_j: queue.Job) -> ! {}).serve("woken", 1).poll_every(60_000).start()?
+  time.sleep(200)
+  let id = queue.push(s, queue.job("ok", "").on_queue("woken"))?
+  assert_eq(reaches(s, id, "done")?, true)
+  r.stop()
+  closed(s)
+}
+
+// Another program's push isn't heard: its workers find the job on their
+// timer.
+fn test_a_worker_finds_another_programs_jobs_on_its_timer() -> ! {
+  let s = queue_mysql.on_mysql(URL)?
+  let other = queue_mysql.on_mysql(URL)?
+  let r = queue.worker(s).handle("ok", fn(_j: queue.Job) -> ! {}).serve("timer", 1).poll_every(100).start()?
+  let id = queue.push(other, queue.job("ok", "").on_queue("timer"))?
+  assert_eq(reaches(s, id, "done")?, true)
+  r.stop()
+  closed(s)
+  closed(other)
+}
+
+// ================================================================ your transaction
+
+// Pushed with a transaction's connection: gone if it rolls back, kept if
+// it commits.
+fn test_jobs_pushed_in_a_transaction() -> ! {
+  let db = mysql.pool(URL, 2)?
+  queue_mysql.install(db)?
+  let s = queue_mysql.store(db)
+  let ids: Channel[Int] = channel()
+
+  db.transaction(fn(tx: mysql.Conn) -> ! {
+    ids.send(queue.push(queue_mysql.store(tx), queue.job("receipt", "1043").on_queue("in-tx"))?)
+    Failed("the order failed")
+  }) catch ignored {}
+  let dropped = ids.receive() ?? 0
+  assert(dropped > 0, "pushed inside: {dropped}")
+  let gone = match queue.find(s, dropped)? {
+    some(_) -> false
+    none -> true
+  }
+  assert_eq(gone, true)
+
+  db.transaction(fn(tx: mysql.Conn) -> ! {
+    ids.send(queue.push(queue_mysql.store(tx), queue.job("receipt", "1044").on_queue("in-tx"))?)
+  })?
+  let kept = ids.receive() ?? 0
+  assert_eq((queue.find(s, kept)? ?? panic("lost")).payload, "1044")
+  assert_eq(queue.delete(s, kept)?, true)
+  db.close()
+}
+
+/*
+  What needs a transaction (taking jobs, locks, counters, lists) runs
+  inside yours on a transaction's connection: MySQL would commit yours if
+  another began. A rollback undoes it all.
+*/
+fn test_the_store_inside_your_transaction() -> ! {
+  let db = mysql.connect(URL)?
+  queue_mysql.install(db)?
+  let names: Channel[String] = channel()
+  db.transaction(fn(tx: mysql.Conn) -> ! {
+    let s = queue_mysql.store(tx)
+    let id = queue.push(s, queue.job("inside", "x").on_queue("inside-tx"))?
+    let claim = s.claim
+    let taken = claim("inside-tx", 5)?
+    names.send("{taken.len()} {taken[0].id == id}")
+
+    let c = s.coord ?? panic("no coord")
+    let lock = c.lock
+    let add = c.add
+    let append = c.append
+    let shift = c.shift
+    let take = c.take
+    names.send("{lock("inside-lock", 60_000)?} {add("inside-count", 2, 0)?} {append("inside-list", "a", 0)?}")
+    names.send("{shift("inside-list")? ?? "none"} {take("inside-list")?.len()}")
+
+    // Still in the same transaction: nothing was committed by the store.
+    names.send(tx.status()?)
+    Failed("roll it all back")
+  }) catch ignored {}
+
+  assert_eq(names.receive() ?? "", "1 true")
+  assert_eq(names.receive() ?? "", "true 2 1")
+  assert_eq(names.receive() ?? "", "a 0")
+  assert_eq(names.receive() ?? "", "transaction")
+
+  // Rolled back: the job and the values were never kept.
+  let rows = db.query("select count(*) as n from binx_jobs where queue = 'inside-tx'", [])?
+  assert_eq(rows[0].int("n") ?? -1, 0)
+  let kv = db.query("select count(*) as n from binx_queue_kv where k in ('inside-lock', 'inside-count')", [])?
+  assert_eq(kv[0].int("n") ?? -1, 0)
+  db.close()
+}
+
+// ================================================================ the tables
+
+// Installing again is cheap and safe, and the SQL is there for a
+// migration.
+fn test_install_runs_once_and_gives_its_sql() -> ! {
+  let db = mysql.connect(URL)?
+  queue_mysql.install(db)?
+  queue_mysql.install(db)?
+  let v = db.one("select value from binx_queue_meta where k = 'schema'", [])?
+  assert_eq(v.string("value") ?? "", "binx-queue mysql schema 1")
+  assert(queue_mysql.schema().contains("create table if not exists binx_jobs"), "the jobs table")
+  assert(queue_mysql.schema().contains("for update") == false, "no data in the schema")
+  db.close()
+}
+
+/*
+  A database where the user may only read: the tables can't be made, so
+  the store fails with the server's reason, and lets go of its pool.
+*/
+fn test_a_store_that_cant_make_its_tables() -> ! {
+  let root = mysql.connect(ROOT)?
+  let _ = root.run(
+    """
+    create database if not exists queue_empty;
+    create user if not exists 'reader'@'%' identified by 'secret';
+    grant select on queue_empty.* to 'reader'@'%'
+    """,
+  )?
+  root.close()
+
+  let got = match queue_mysql.on_mysql("mysql://reader:secret@127.0.0.1:53406/queue_empty?ssl_mode=disable&allow_public_key_retrieval=yes") {
+    ok(s) -> {
+      closed(s)
+      "made"
+    }
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Forbidden")
+}
+
+// A failure other than a missing table, while reading the version, is
+// given back as it is.
+fn test_install_gives_back_other_failures() -> ! {
+  let db = mysql.connect(URL)?
+  db.close()
+  let got = match queue_mysql.install(db) {
+    ok -> "installed"
+    err(e) -> "failed"
+  }
+  assert_eq(got, "failed")
+}
+
+fn test_a_server_that_is_down() {
+  let got = match queue_mysql.on_mysql("mysql://binx:secret@127.0.0.1:1/shop") {
+    ok(s) -> {
+      closed(s)
+      "connected"
+    }
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Unavailable")
+}
+
+// ================================================================ the server's limits
+
+// A queue name longer than the column: MySQL's strict mode refuses it, and
+// the push fails (not taken for a held unique key).
+fn test_a_push_the_server_refuses() -> ! {
+  let s = queue_mysql.on_mysql(URL)?
+  var long = "q"
+  for _ in 0..300 {
+    long = long + "x"
+  }
+  let got = match queue.push(s, queue.job("k", "").on_queue(long)) {
+    ok(id) -> "pushed {id}"
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Invalid")
+  closed(s)
+}
+
+// Retrying a job whose unique key another job holds now: it runs again,
+// without the key.
+fn test_a_retried_job_whose_key_is_held() -> ! {
+  let s = queue_mysql.on_mysql(URL)?
+  let first = queue.push(s, queue.job("k", "1").on_queue("held-key").unique_by("held-key-1"))?
+  assert_eq(queue.cancel(s, first)?, true)
+  let second = queue.push(s, queue.job("k", "2").on_queue("held-key").unique_by("held-key-1"))?
+  assert(second != first, "a new job once the first was cancelled")
+
+  assert_eq(queue.retry(s, first)?, true)
+  assert_eq((queue.find(s, first)? ?? panic("gone")).state, "ready")
+  // The key stays with the second: a third push gives the second.
+  assert_eq(queue.push(s, queue.job("k", "3").on_queue("held-key").unique_by("held-key-1"))?, second)
+  assert_eq(queue.clear(s, "held-key", "")?, 2)
+  closed(s)
+}
+
+fn test_only_retry_cancel_and_delete() -> ! {
+  let s = queue_mysql.on_mysql(URL)?
+  let change = s.change
+  let got = match change(1, "archive") {
+    ok(b) -> "{b}"
+    err(e) -> e.message
+  }
+  assert_eq(got, "queue: a job can be retried, cancelled or deleted, not archive")
+  closed(s)
+}
+
+// Locks, counters and lists whose time is over start again; an expired
+// list gives nothing.
+fn test_values_whose_time_is_over() -> ! {
+  let s = queue_mysql.on_mysql(URL)?
+  let c = s.coord ?? panic("no coord")
+  let lock = c.lock
+  let add = c.add
+  let append = c.append
+  let shift = c.shift
+  let take = c.take
+  let get = c.get
+  let set = c.set
+
+  assert_eq(lock("ttl-lock", 100)?, true)
+  assert_eq(lock("ttl-lock", 100)?, false)
+  assert_eq(add("ttl-count", 5, 100)?, 5)
+  assert_eq(append("ttl-list", "a", 100)?, 1)
+  set("ttl-value", "v", 100)?
+  time.sleep(400)
+
+  assert_eq(lock("ttl-lock", 0)?, true)
+  assert_eq(add("ttl-count", 1, 0)?, 1)
+  assert_eq(get("ttl-value")? ?? "none", "none")
+  assert_eq(shift("ttl-list")? ?? "none", "none")
+  assert_eq(take("ttl-list")?.len(), 0)
+  assert_eq(append("ttl-list", "b", 0)?, 1)
+  assert_eq(take("ttl-list")?.join(","), "b")
+  assert_eq(take("ttl-list")?.len(), 0)
+  closed(s)
+}
+
+// Retrying a job whose unique key nobody holds: it takes the key back, so
+// pushing the same key again gives it.
+fn test_a_retried_job_takes_its_key_back() -> ! {
+  let s = queue_mysql.on_mysql(URL)?
+  let id = queue.push(s, queue.job("k", "1").on_queue("free-key").unique_by("free-key-1"))?
+  assert_eq(queue.cancel(s, id)?, true)
+  assert_eq(queue.retry(s, id)?, true)
+  assert_eq(queue.push(s, queue.job("k", "2").on_queue("free-key").unique_by("free-key-1"))?, id)
+  assert_eq(queue.clear(s, "free-key", "")?, 1)
+  closed(s)
+}
+
+// ================================================================ waking
+
+// Two workers waiting on one store: one stops, the other is still told;
+// closing the store ends the wait of any still waiting.
+fn test_waiting_workers_stop_alone_and_with_the_store() -> ! {
+  let s = queue_mysql.on_mysql(URL)?
+  let wake = s.wake
+  let a = wake(["wake-a"])? ?? panic("no wake")
+  let b = wake(["wake-b"])? ?? panic("no wake")
+  let stop_a = a.stop
+  stop_a()
+  assert_eq(a.ch.receive_within(5_000) ?? "closed", "closed")
+
+  let _ = queue.push(s, queue.job("k", "").on_queue("wake-b"))?
+  assert_eq(b.ch.receive_within(5_000) ?? "nothing", "wake-b")
+
+  closed(s)
+  assert_eq(b.ch.receive_within(5_000) ?? "closed", "closed")
+  let db = mysql.connect(URL)?
+  let _ = db.exec("delete from binx_jobs where queue = 'wake-b'", [])?
+  db.close()
+}

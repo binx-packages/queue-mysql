@@ -1,0 +1,8 @@
+{
+  "name": "queue_mysql",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "mysql": "github.com/binx-packages/mysql@main",
+    "queue": "github.com/binx-packages/queue@main"
+  }
+}

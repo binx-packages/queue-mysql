@@ -3,12 +3,12 @@
   "packages": {
     "github.com/binx-packages/mysql": {
       "version": "main",
-      "commit": "4fe40d6d6009119f2422730fa8af8d69058566b5",
+      "commit": "cedc92ce00c4e458327c1199653baff1fbbb459a",
       "sha256": "65baa06cca64cc1263679b7f027b51dc046e67cfa45f6caff7f421f5542e8586"
     },
     "github.com/binx-packages/postgres": {
       "version": "main",
-      "commit": "61d04753ab7d118e40b197a681ae3fcc0483582f",
+      "commit": "c8194025c02d114ffd4be1ad1c880419177f3fea",
       "sha256": "241fc7d84c18a3b04e4f4cba5f180f246e300ed436a21ed23a90ac326c2df822"
     },
     "github.com/binx-packages/queue": {

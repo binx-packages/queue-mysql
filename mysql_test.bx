@@ -368,13 +368,13 @@ fn test_waiting_workers_stop_alone_and_with_the_store() -> ! {
   let b = wake(["wake-b"])? ?? panic("no wake")
   let stop_a = a.stop
   stop_a()
-  assert_eq(a.ch.receive_within(5_000) ?? "closed", "closed")
+  assert_eq(a.ch.receive_within(5_000).value() ?? "closed", "closed")
 
   let _ = queue.push(s, queue.job("k", "").on_queue("wake-b"))?
-  assert_eq(b.ch.receive_within(5_000) ?? "nothing", "wake-b")
+  assert_eq(b.ch.receive_within(5_000).value() ?? "nothing", "wake-b")
 
   closed(s)
-  assert_eq(b.ch.receive_within(5_000) ?? "closed", "closed")
+  assert_eq(b.ch.receive_within(5_000).value() ?? "closed", "closed")
   let db = mysql.connect(URL)?
   let _ = db.exec("delete from binx_jobs where queue = 'wake-b'", [])?
   db.close()

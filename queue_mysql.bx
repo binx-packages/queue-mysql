@@ -291,7 +291,7 @@ private fn mysql_store(db: mysql.Conn) -> queue.Store {
   },
   // shift: the first item of a list, taken away.
     fn(key: String) -> String?! {
-    let got: Channel[String?] = channel()
+    let got: Channel[TextReply] = channel()
     atomic(db, fn(t: mysql.Conn) -> ! {
       let rows = t.query(
         "select items from binx_queue_kv where k = ? and (expires_at is null or expires_at > {NOW}) for update",
@@ -299,13 +299,14 @@ private fn mysql_store(db: mysql.Conn) -> queue.Store {
       )?
       let items = list_of(if rows.len() > 0 { rows[0].string("items") ?? "[]" } else { "[]" })
       if items.len() == 0 {
-        got.send(none)
+        got.send(TextReply(none))
         return
       }
       let _ = t.exec("update binx_queue_kv set items = json_remove(items, '$[0]') where k = ?", [key])?
-      got.send(items[0])
+      got.send(TextReply(items[0]))
     })?
-    got.receive() ?? none
+    let reply = got.receive() ?? TextReply(none)
+    reply.value
   },
   // take: every item of a list, and the list gone.
     fn(key: String) -> List[String]! {
@@ -544,18 +545,23 @@ private fn finish(db: mysql.Conn, j: queue.Job, f: queue.Finish) -> ! {
   )?
 }
 
+// An answer that may be "there's none": a channel can't carry a bare `none`.
+type TextReply {
+  value: String?
+}
+
 private fn change(db: mysql.Conn, hub: Channel[Ask], id: Int, what: String) -> Bool! {
   if what == "retry" {
     // Its unique key back, unless another job holds it now. MySQL can't
     // read the table it updates in one statement: two, in a transaction.
-    let got: Channel[String?] = channel()
+    let got: Channel[TextReply] = channel()
     atomic(db, fn(t: mysql.Conn) -> ! {
       let rows = t.query(
         "select queue, unique_key from binx_jobs where id = ? and state in ('dead', 'cancelled') for update",
         ["{id}"],
       )?
       if rows.len() == 0 {
-        got.send(none)
+        got.send(TextReply(none))
         return
       }
       var hold: String? = none
@@ -571,9 +577,10 @@ private fn change(db: mysql.Conn, hub: Channel[Ask], id: Int, what: String) -> B
         "update binx_jobs set state = 'ready', attempt = 0, run_at = {NOW}, finished_at = null, unique_hold = ? where id = ?",
         [hold, "{id}"],
       )?
-      got.send(rows[0].string("queue") ?? "default")
+      got.send(TextReply(rows[0].string("queue") ?? "default"))
     })?
-    match got.receive() ?? none {
+    let reply = got.receive() ?? TextReply(none)
+    match reply.value {
       some(q) -> {
         hub.send(Tell(q))
         return true

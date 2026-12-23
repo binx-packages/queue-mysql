@@ -4,5 +4,18 @@
   "dependencies": {
     "mysql": "github.com/binx-packages/mysql@main",
     "queue": "github.com/binx-packages/queue@main"
+  },
+  "permissions": {
+    "mysql": [
+      "network",
+      "files"
+    ],
+    "postgres": [
+      "network"
+    ],
+    "queue": [
+      "network",
+      "files"
+    ]
   }
 }

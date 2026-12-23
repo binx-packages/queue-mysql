@@ -3,8 +3,8 @@
   "packages": {
     "github.com/binx-packages/mysql": {
       "version": "main",
-      "commit": "4fe40d6d6009119f2422730fa8af8d69058566b5",
-      "sha256": "65baa06cca64cc1263679b7f027b51dc046e67cfa45f6caff7f421f5542e8586"
+      "commit": "2f9ea00093a1c364d8759bd47abced9e721a2e5a",
+      "sha256": "d5c5c05475a331d51903a9753fd9e96f90511e75b08cdcf60fd31b265c7613e9"
     },
     "github.com/binx-packages/postgres": {
       "version": "main",

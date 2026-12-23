@@ -3,13 +3,13 @@
   "packages": {
     "github.com/binx-packages/mysql": {
       "version": "main",
-      "commit": "2f9ea00093a1c364d8759bd47abced9e721a2e5a",
-      "sha256": "d5c5c05475a331d51903a9753fd9e96f90511e75b08cdcf60fd31b265c7613e9"
+      "commit": "ae50a1aca57c21cefa992411f1574aa146f565e4",
+      "sha256": "ea745b773d400b8fb70143d02f784a193b7a5cce2abd66b2f775a4bcaa731080"
     },
     "github.com/binx-packages/postgres": {
       "version": "main",
-      "commit": "a911129804b2f2001a370d138299a330b3cba4b3",
-      "sha256": "2d59613a1e31fc37eb945be760e754390ecd3f30eab44d29bc5ff758b7abbbf6"
+      "commit": "810b6c77c572e048a244174501640b230e706c65",
+      "sha256": "8f0d99cea27268103368c313ab15ee44af21c2087eee8856ed2def3c907945da"
     },
     "github.com/binx-packages/queue": {
       "version": "main",

@@ -203,128 +203,128 @@ private fn mysql_store(db: mysql.Conn) -> queue.Store {
   spawn wake_hub(hub)
 
   let c = queue.Coord(
-  // lock: taken when the row is new or its time is over, marked with a
-  // token of ours, so whether we took it is read back, not guessed.
+    // lock: taken when the row is new or its time is over, marked with a
+    // token of ours, so whether we took it is read back, not guessed.
     fn(key: String, ms: Int) -> Bool! {
-    let token = "locked:{crypto.random_bytes(12).hex()}"
-    let got: Channel[String] = channel()
-    atomic(db, fn(t: mysql.Conn) -> ! {
-      let _ = t.exec(
-        """
+      let token = "locked:{crypto.random_bytes(12).hex()}"
+      let got: Channel[String] = channel()
+      atomic(db, fn(t: mysql.Conn) -> ! {
+        let _ = t.exec(
+          """
           insert into binx_queue_kv (k, value, items, expires_at) values (?, ?, '[]', {EXPIRES})
           on duplicate key update
             value = if({EXPIRED}, ?, value),
             items = if({EXPIRED}, '[]', items),
             expires_at = if({EXPIRED}, {EXPIRES}, expires_at)
           """,
-        [key, token, "{ms}", "{ms}", token, "{ms}", "{ms}"],
-      )?
-      got.send(t.one("select value from binx_queue_kv where k = ?", [key])?.string("value") ?? "")
-    })?
-    (got.receive() ?? "") == token
-  },
-  // unlock
+          [key, token, "{ms}", "{ms}", token, "{ms}", "{ms}"],
+        )?
+        got.send(t.one("select value from binx_queue_kv where k = ?", [key])?.string("value") ?? "")
+      })?
+      (got.receive() ?? "") == token
+    },
+    // unlock
     fn(key: String) -> ! {
-    let _ = db.exec("delete from binx_queue_kv where k = ?", [key])?
-  },
-  // add: a counter, started again at 0 once its time is over.
+      let _ = db.exec("delete from binx_queue_kv where k = ?", [key])?
+    },
+    // add: a counter, started again at 0 once its time is over.
     fn(key: String, by: Int, ms: Int) -> Int! {
-    let got: Channel[Int] = channel()
-    atomic(db, fn(t: mysql.Conn) -> ! {
-      let _ = t.exec(
-        """
+      let got: Channel[Int] = channel()
+      atomic(db, fn(t: mysql.Conn) -> ! {
+        let _ = t.exec(
+          """
           insert into binx_queue_kv (k, value, items, expires_at) values (?, ?, '[]', {EXPIRES})
           on duplicate key update
             value = cast(if({EXPIRED}, 0, coalesce(cast(nullif(value, '') as signed), 0)) + cast(? as signed) as char),
             items = if({EXPIRED}, '[]', items),
             expires_at = if({EXPIRED}, {EXPIRES}, expires_at)
           """,
-        [key, "{by}", "{ms}", "{ms}", "{by}", "{ms}", "{ms}"],
-      )?
-      let v = t.one("select value from binx_queue_kv where k = ?", [key])?.string("value") ?? "0"
-      got.send(v.to_int() ?? 0)
-    })?
-    got.receive() ?? 0
-  },
-  // get
+          [key, "{by}", "{ms}", "{ms}", "{by}", "{ms}", "{ms}"],
+        )?
+        let v = t.one("select value from binx_queue_kv where k = ?", [key])?.string("value") ?? "0"
+        got.send(v.to_int() ?? 0)
+      })?
+      got.receive() ?? 0
+    },
+    // get
     fn(key: String) -> String?! {
-    let rows = db.query(
-      "select value from binx_queue_kv where k = ? and (expires_at is null or expires_at > {NOW})",
-      [key],
-    )?
-    if rows.len() == 0 {
-      return none
-    }
-    rows[0].string("value")
-  },
-  // set
+      let rows = db.query(
+        "select value from binx_queue_kv where k = ? and (expires_at is null or expires_at > {NOW})",
+        [key],
+      )?
+      if rows.len() == 0 {
+        return none
+      }
+      rows[0].string("value")
+    },
+    // set
     fn(key: String, value: String, ms: Int) -> ! {
-    let _ = db.exec(
-      """
+      let _ = db.exec(
+        """
         insert into binx_queue_kv (k, value, items, expires_at) values (?, ?, '[]', {EXPIRES})
         on duplicate key update value = ?, items = '[]', expires_at = {EXPIRES}
         """,
-      [key, value, "{ms}", "{ms}", value, "{ms}", "{ms}"],
-    )?
-  },
-  // forget
+        [key, value, "{ms}", "{ms}", value, "{ms}", "{ms}"],
+      )?
+    },
+    // forget
     fn(key: String) -> ! {
-    let _ = db.exec("delete from binx_queue_kv where k = ?", [key])?
-  },
-  // append: to a list, started again once its time is over.
+      let _ = db.exec("delete from binx_queue_kv where k = ?", [key])?
+    },
+    // append: to a list, started again once its time is over.
     fn(key: String, value: String, ms: Int) -> Int! {
-    let got: Channel[Int] = channel()
-    atomic(db, fn(t: mysql.Conn) -> ! {
-      let _ = t.exec(
-        """
+      let got: Channel[Int] = channel()
+      atomic(db, fn(t: mysql.Conn) -> ! {
+        let _ = t.exec(
+          """
           insert into binx_queue_kv (k, value, items, expires_at) values (?, '', json_array(?), {EXPIRES})
           on duplicate key update
             value = if({EXPIRED}, '', value),
             items = if({EXPIRED}, json_array(?), json_array_append(items, '$', ?)),
             expires_at = if({EXPIRED}, {EXPIRES}, expires_at)
           """,
-        [key, value, "{ms}", "{ms}", value, value, "{ms}", "{ms}"],
-      )?
-      got.send(t.one("select json_length(items) as n from binx_queue_kv where k = ?", [key])?.int("n") ?? 0)
-    })?
-    got.receive() ?? 0
-  },
-  // shift: the first item of a list, taken away.
+          [key, value, "{ms}", "{ms}", value, value, "{ms}", "{ms}"],
+        )?
+        got.send(t.one("select json_length(items) as n from binx_queue_kv where k = ?", [key])?.int("n") ?? 0)
+      })?
+      got.receive() ?? 0
+    },
+    // shift: the first item of a list, taken away.
     fn(key: String) -> String?! {
-    let got: Channel[TextReply] = channel()
-    atomic(db, fn(t: mysql.Conn) -> ! {
-      let rows = t.query(
-        "select items from binx_queue_kv where k = ? and (expires_at is null or expires_at > {NOW}) for update",
-        [key],
-      )?
-      let items = list_of(if rows.len() > 0 { rows[0].string("items") ?? "[]" } else { "[]" })
-      if items.len() == 0 {
-        got.send(TextReply(none))
-        return
-      }
-      let _ = t.exec("update binx_queue_kv set items = json_remove(items, '$[0]') where k = ?", [key])?
-      got.send(TextReply(items[0]))
-    })?
-    let reply = got.receive() ?? TextReply(none)
-    reply.value
-  },
-  // take: every item of a list, and the list gone.
+      let got: Channel[TextReply] = channel()
+      atomic(db, fn(t: mysql.Conn) -> ! {
+        let rows = t.query(
+          "select items from binx_queue_kv where k = ? and (expires_at is null or expires_at > {NOW}) for update",
+          [key],
+        )?
+        let items = list_of(if rows.len() > 0 { rows[0].string("items") ?? "[]" } else { "[]" })
+        if items.len() == 0 {
+          got.send(TextReply(none))
+          return
+        }
+        let _ = t.exec("update binx_queue_kv set items = json_remove(items, '$[0]') where k = ?", [key])?
+        got.send(TextReply(items[0]))
+      })?
+      let reply = got.receive() ?? TextReply(none)
+      reply.value
+    },
+    // take: every item of a list, and the list gone.
     fn(key: String) -> List[String]! {
-    let got: Channel[List[String]] = channel()
-    atomic(db, fn(t: mysql.Conn) -> ! {
-      let rows = t.query(
-        "select items from binx_queue_kv where k = ? and (expires_at is null or expires_at > {NOW}) for update",
-        [key],
-      )?
-      if rows.len() == 0 {
-        got.send([])
-        return
-      }
-      let _ = t.exec("delete from binx_queue_kv where k = ?", [key])?
-      got.send(list_of(rows[0].string("items") ?? "[]"))
-    })?
-    got.receive() ?? []
-  },
+      let got: Channel[List[String]] = channel()
+      atomic(db, fn(t: mysql.Conn) -> ! {
+        let rows = t.query(
+          "select items from binx_queue_kv where k = ? and (expires_at is null or expires_at > {NOW}) for update",
+          [key],
+        )?
+        if rows.len() == 0 {
+          got.send([])
+          return
+        }
+        let _ = t.exec("delete from binx_queue_kv where k = ?", [key])?
+        got.send(list_of(rows[0].string("items") ?? "[]"))
+      })?
+      got.receive() ?? []
+    },
   )
 
   queue.Store(
@@ -332,60 +332,60 @@ private fn mysql_store(db: mysql.Conn) -> queue.Store {
     fn(jobs: List[queue.Job]) -> List[Int]! { push(db, hub, jobs) },
     fn(name: String, n: Int) -> List[queue.Job]! { claim(db, name, n) },
     fn(j: queue.Job, f: queue.Finish) -> ! { finish(db, j, f) },
-  // touch: a job's progress
+    // touch: a job's progress
     fn(id: Int, progress: String) -> ! {
-    let _ = db.exec("update binx_jobs set progress = ? where id = ?", [progress, "{id}"])?
-  },
-  // find
+      let _ = db.exec("update binx_jobs set progress = ? where id = ?", [progress, "{id}"])?
+    },
+    // find
     fn(id: Int) -> queue.Stored?! {
-    let rows = db.query("select {COLUMNS} from binx_jobs where id = ?", ["{id}"])?
-    if rows.len() == 0 {
-      return none
-    }
-    stored_of(rows[0])
-  },
-  // list: by state and queue ("" for any), oldest first. The limit is
-  // written in (an Int): MySQL refuses a text value for LIMIT.
+      let rows = db.query("select {COLUMNS} from binx_jobs where id = ?", ["{id}"])?
+      if rows.len() == 0 {
+        return none
+      }
+      stored_of(rows[0])
+    },
+    // list: by state and queue ("" for any), oldest first. The limit is
+    // written in (an Int): MySQL refuses a text value for LIMIT.
     fn(state: String, name: String, n: Int) -> List[queue.Stored]! {
-    let rows = db.query(
-      """
+      let rows = db.query(
+        """
         select {COLUMNS} from binx_jobs
         where (? = '' or state = ?) and (? = '' or queue = ?)
         order by id limit {n}
         """,
-      [state, state, name, name],
-    )?
-    var out: List[queue.Stored] = []
-    for r in rows {
-      out.push(stored_of(r))
-    }
-    out
-  },
+        [state, state, name, name],
+      )?
+      var out: List[queue.Stored] = []
+      for r in rows {
+        out.push(stored_of(r))
+      }
+      out
+    },
     fn(id: Int, what: String) -> Bool! { change(db, hub, id, what) },
-  // clear: a queue's jobs (or every queue's) in a state, or all but running
+    // clear: a queue's jobs (or every queue's) in a state, or all but running
     fn(name: String, state: String) -> Int! {
-    db.exec(
-      """
+      db.exec(
+        """
         delete from binx_jobs
         where (? = '' or queue = ?)
           and (case when ? = '' then state <> 'running' else state = ? end)
         """,
-      [name, name, state, state],
-    )
-  },
-  // counts: "queue/state" -> how many
+        [name, name, state, state],
+      )
+    },
+    // counts: "queue/state" -> how many
     fn() -> Map[String, Int]! {
-    let rows = db.query("select queue, state, count(*) as n from binx_jobs group by queue, state", [])?
-    var out: Map[String, Int] = {}
-    for r in rows {
-      out["{r.string("queue") ?? ""}/{r.string("state") ?? ""}"] = r.int("n") ?? 0
-    }
-    out
-  },
-  // rescue: jobs whose worker stopped while running them
+      let rows = db.query("select queue, state, count(*) as n from binx_jobs group by queue, state", [])?
+      var out: Map[String, Int] = {}
+      for r in rows {
+        out["{r.string("queue") ?? ""}/{r.string("state") ?? ""}"] = r.int("n") ?? 0
+      }
+      out
+    },
+    // rescue: jobs whose worker stopped while running them
     fn(grace: Int) -> Int! {
-    db.exec(
-      """
+      db.exec(
+        """
         update binx_jobs set
           state = case when attempt >= max_attempts then 'dead' else 'ready' end,
           finished_at = case when attempt >= max_attempts then {NOW} end,
@@ -394,23 +394,23 @@ private fn mysql_store(db: mysql.Conn) -> queue.Store {
           last_error = 'its worker stopped while running it'
         where state = 'running' and started_at < {NOW} - (timeout_ms + cast(? as signed))
         """,
-      ["{grace}"],
-    )
-  },
-  // prune: finished jobs older than ms
+        ["{grace}"],
+      )
+    },
+    // prune: finished jobs older than ms
     fn(ms: Int) -> Int! {
-    db.exec(
-      "delete from binx_jobs where state in ('done', 'cancelled') and finished_at < {NOW} - cast(? as signed)",
-      ["{ms}"],
-    )
-  },
-  // wake: this program's workers, told by its pushes
+      db.exec(
+        "delete from binx_jobs where state in ('done', 'cancelled') and finished_at < {NOW} - cast(? as signed)",
+        ["{ms}"],
+      )
+    },
+    // wake: this program's workers, told by its pushes
     fn(names: List[String]) -> queue.Wake?! {
-    let ch: Channel[String] = channel()
-    let id = crypto.random_bytes(6).hex()
-    hub.send(Watch(id, names, ch))
-    queue.Wake(ch, fn() { hub.send(Unwatch(id)) })
-  },
+      let ch: Channel[String] = channel()
+      let id = crypto.random_bytes(6).hex()
+      hub.send(Watch(id, names, ch))
+      queue.Wake(ch, fn() { hub.send(Unwatch(id)) })
+    },
     c,
     fn() { hub.send(Stop) },
   )
@@ -446,8 +446,8 @@ private fn push(db: mysql.Conn, hub: Channel[Ask], jobs: List[queue.Job]) -> Lis
          ?, '', '', ?, {EXPIRES}, {NOW})
       """,
       [j.queue, j.kind, j.payload, "{j.priority}", "{j.max_attempts}", "{j.timeout_ms}",
-      "{j.at_ms}", "{j.at_ms}", "{j.delay_ms}", j.unique_key, j.trace,
-      queue.options_of(j), j.unique_key, "{j.unique_for_ms}", "{j.unique_for_ms}"],
+        "{j.at_ms}", "{j.at_ms}", "{j.delay_ms}", j.unique_key, j.trace,
+        queue.options_of(j), j.unique_key, "{j.unique_for_ms}", "{j.unique_for_ms}"],
     ) {
       ok(id) -> {
         hub.send(Tell(j.queue))
@@ -541,7 +541,7 @@ private fn finish(db: mysql.Conn, j: queue.Job, f: queue.Finish) -> ! {
     where id = ? and state = 'running'
     """,
     [f.state, f.error, f.result, queue.options_of(done), "{back}", f.state, "{f.retry_in_ms}",
-    f.state, f.state, "{j.id}"],
+      f.state, f.state, "{j.id}"],
   )?
 }
 

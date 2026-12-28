@@ -383,26 +383,44 @@ private fn mysql_store(db: mysql.Conn) -> queue.Store {
       out
     },
     // rescue: jobs whose worker stopped while running them
+    // (Found first, without locks, then changed by their ids: a search that
+    // locks takes the index before the job, and saving a job's end takes the
+    // job before the index. MySQL stops one of two that meet like that.)
     fn(grace: Int) -> Int! {
+      let stuck = "state = 'running' and started_at < {NOW} - (timeout_ms + cast(? as signed))"
+      let ids = ids_of(db.query("select id from binx_jobs where {stuck}", ["{grace}"])?)
+      if ids.len() == 0 {
+        return 0
+      }
       db.exec(
         """
-        update binx_jobs set
+        update binx_jobs force index (primary) set
           state = case when attempt >= max_attempts then 'dead' else 'ready' end,
           finished_at = case when attempt >= max_attempts then {NOW} end,
           unique_hold = case when attempt >= max_attempts then null else unique_hold end,
           run_at = {NOW},
           last_error = 'its worker stopped while running it'
-        where state = 'running' and started_at < {NOW} - (timeout_ms + cast(? as signed))
+        where id in ({id_list(ids)}) and {stuck}
         """,
         ["{grace}"],
       )
     },
     // prune: finished jobs older than ms
     fn(ms: Int) -> Int! {
-      db.exec(
-        "delete from binx_jobs where state in ('done', 'cancelled') and finished_at < {NOW} - cast(? as signed)",
-        ["{ms}"],
-      )
+      let old = "state in ('done', 'cancelled') and finished_at < {NOW} - cast(? as signed)"
+      var gone = 0
+      while true {
+        let ids = ids_of(db.query("select id from binx_jobs where {old} limit {PRUNED}", ["{ms}"])?)
+        if ids.len() == 0 {
+          return gone
+        }
+        let n = db.exec("delete j from binx_jobs j force index (primary) where id in ({id_list(ids)}) and {old}", ["{ms}"])?
+        gone += n
+        // The last ones, or another program is removing the same.
+        if ids.len() < PRUNED or n == 0 {
+          return gone
+        }
+      }
     },
     // wake: this program's workers, told by its pushes
     fn(names: List[String]) -> queue.Wake?! {
@@ -469,14 +487,16 @@ private fn push(db: mysql.Conn, hub: Channel[Ask], jobs: List[queue.Job]) -> Lis
 /*
   Takes up to `n` jobs of a queue: locked with SKIP LOCKED, so another
   worker taking at the same moment passes them by instead of waiting, and
-  marked running in the same transaction.
+  marked running in the same transaction. The index gives them in order, so
+  only the ones it takes are locked: with another, MySQL would sort, and lock
+  every job that's ready.
 */
 private fn claim(db: mysql.Conn, name: String, n: Int) -> List[queue.Job]! {
   let got: Channel[List[Int]] = channel()
   atomic(db, fn(t: mysql.Conn) -> ! {
     let rows = t.query(
       """
-        select id from binx_jobs
+        select id from binx_jobs force index (binx_jobs_ready)
         where queue = ? and state = 'ready' and run_at <= {NOW}
         order by priority, run_at, id
         limit {n}
@@ -484,14 +504,11 @@ private fn claim(db: mysql.Conn, name: String, n: Int) -> List[queue.Job]! {
         """,
       [name],
     )?
-    var ids: List[Int] = []
-    for r in rows {
-      ids.push(r.int("id") ?? 0)
-    }
+    let ids = ids_of(rows)
     if ids.len() > 0 {
       let _ = t.exec(
         """
-          update binx_jobs
+          update binx_jobs force index (primary)
           set state = 'running', attempt = attempt + 1, started_at = {NOW},
             unique_hold = case when options like '%"unique_until_start":true%' then null else unique_hold end
           where id in ({id_list(ids)})
@@ -514,7 +531,24 @@ private fn claim(db: mysql.Conn, name: String, n: Int) -> List[queue.Job]! {
   jobs
 }
 
-// Ids for `in (...)`: numbers, written in.
+// The ids a query found.
+private fn ids_of(rows: List[mysql.Row]) -> List[Int] {
+  var ids: List[Int] = []
+  for r in rows {
+    ids.push(r.int("id") ?? 0)
+  }
+  ids
+}
+
+// How many old jobs are removed at a time, so the others don't wait for long.
+let PRUNED = 1_000
+
+/*
+  Ids for `in (...)`: numbers, written in. A statement that changes these jobs
+  says `force index (primary)`: MySQL reads a small table whole otherwise, and
+  locks each job it reads. Another worker would pass by the ones that are ready,
+  and sleep until its next look.
+*/
 private fn id_list(ids: List[Int]) -> String {
   var parts: List[String] = []
   for id in ids {

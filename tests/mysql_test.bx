@@ -131,6 +131,61 @@ fn test_a_worker_finds_another_programs_jobs_on_its_timer() -> ! {
   closed(other)
 }
 
+// ================================================================ housekeeping
+
+/*
+  Looking for stuck jobs locked every running one: it waited for the workers
+  that were saving theirs, and MySQL stopped one of the two ("Deadlock found").
+  Now a running job that another connection holds isn't touched.
+*/
+fn test_looking_for_stuck_jobs_waits_for_nobody() -> ! {
+  let s = queue_mysql.on_mysql(URL)?
+  let db = mysql.pool(URL, 2)?
+  let id = queue.push(s, queue.job("busy", "").on_queue("held"))?
+  db.exec(
+    "update binx_jobs set state = 'running', started_at = cast(unix_timestamp(now(3)) * 1000 as signed) where id = ?",
+    ["{id}"],
+  )?
+
+  let rescue = s.rescue
+  db.transaction(fn(t: mysql.Conn) -> ! {
+    let _ = t.query("select id from binx_jobs where id = ? for update", ["{id}"])?
+    let _ = rescue(60_000)?
+  })?
+  assert_eq((queue.find(s, id)? ?? panic("gone")).state, "running")
+
+  let _ = db.exec("delete from binx_jobs where id = ?", ["{id}"])?
+  db.close()
+  closed(s)
+}
+
+// More old jobs than are removed at a time.
+fn test_thousands_of_old_jobs_are_removed() -> ! {
+  let s = queue_mysql.on_mysql(URL)?
+  let db = mysql.pool(URL, 1)?
+  // 2,197 rows, made of numbers: reading this table would lock it for the
+  // tests beside this one.
+  let ten = "(select 1 as n union all select 2 union all select 3 union all select 4 union all select 5 union all select 6 union all select 7 union all select 8 union all select 9 union all select 10 union all select 11 union all select 12 union all select 13)"
+  let made = db.exec(
+    """
+      insert into binx_jobs
+        (queue, kind, payload, state, priority, max_attempts, timeout_ms, run_at, trace, options, result, progress,
+         inserted_at, finished_at)
+      select 'many-old', 'old', '', 'done', 0, 1, 1000, 1000, '', '', '', '', 1000, 1000
+      from {ten} a cross join {ten} b cross join {ten} c
+      """,
+    [],
+  )?
+  assert_eq(made, 2_197)
+
+  let prune = s.prune
+  let _ = prune(86_400_000)?
+  let left = db.query("select count(*) as n from binx_jobs where queue = 'many-old'", [])?
+  assert_eq(left[0].int("n") ?? -1, 0)
+  db.close()
+  closed(s)
+}
+
 // ================================================================ your transaction
 
 // Pushed with a transaction's connection: gone if it rolls back, kept if

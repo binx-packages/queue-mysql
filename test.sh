@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the package's tests with coverage: ./test.sh [binx test arguments]
 #
-# A real MySQL in Docker on 127.0.0.1:53406 (DB_IMAGE picks another
+# A real MySQL in Docker on 127.0.0.1:26406 (DB_IMAGE picks another
 # version, or MariaDB); ./test.sh --all runs them on MySQL 8.0, 8.4 and 9
 # and MariaDB 10.6, 10.11, 11.4 and 11.8, one after the other.
 set -eu
@@ -21,7 +21,7 @@ name=binx-queue-mysql-test
 docker rm -fv "$name" >/dev/null 2>&1 || true
 
 # The same settings for MySQL's image and MariaDB's.
-docker run -d --name "$name" -p 127.0.0.1:53406:3306 \
+docker run -d --name "$name" -p 127.0.0.1:26406:3306 \
   -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=shop -e MYSQL_USER=binx -e MYSQL_PASSWORD=secret \
   -e MARIADB_ROOT_PASSWORD=root -e MARIADB_DATABASE=shop -e MARIADB_USER=binx -e MARIADB_PASSWORD=secret \
   "$image" >/dev/null

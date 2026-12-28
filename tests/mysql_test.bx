@@ -13,8 +13,8 @@ import time
 
 // The test server's certificate is one MySQL made for itself, for no
 // name: the tests talk to it in the clear, on 127.0.0.1.
-let URL = "mysql://binx:secret@127.0.0.1:53406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"
-let ROOT = "mysql://root:root@127.0.0.1:53406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"
+let URL = "mysql://binx:secret@127.0.0.1:26406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"
+let ROOT = "mysql://root:root@127.0.0.1:26406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"
 
 fn closed(s: queue.Store) {
   let close = s.close
@@ -290,7 +290,7 @@ fn test_a_store_that_cant_make_its_tables() -> ! {
   )?
   root.close()
 
-  let got = match queue_mysql.on_mysql("mysql://reader:secret@127.0.0.1:53406/queue_empty?ssl_mode=disable&allow_public_key_retrieval=yes") {
+  let got = match queue_mysql.on_mysql("mysql://reader:secret@127.0.0.1:26406/queue_empty?ssl_mode=disable&allow_public_key_retrieval=yes") {
     ok(s) -> {
       closed(s)
       "made"

@@ -167,9 +167,9 @@ private fn job_of(r: mysql.Row) -> queue.Job {
   queue.with_options(j, r.string("options") ?? "")
 }
 
-private fn stored_of(r: mysql.Row) -> queue.Stored {
+private fn stored_of(r: mysql.Row) -> queue.Stored! {
   let j = job_of(r)
-  queue.Stored(j.id, j.queue, j.kind, j.payload, r.string("state") ?? "", j.attempt, j.max_attempts,
+  queue.Stored(j.id, j.queue, j.kind, j.payload, queue.State.from(r.string("state") ?? "")?, j.attempt, j.max_attempts,
     r.string("last_error") ?? "", r.string("result") ?? "", r.string("progress") ?? "",
     r.int("run_at_ms") ?? 0, j.meta)
 }
@@ -342,35 +342,35 @@ private fn mysql_store(db: mysql.Conn) -> queue.Store {
       if rows.len() == 0 {
         return none
       }
-      stored_of(rows[0])
+      stored_of(rows[0])?
     },
     // list: by state and queue ("" for any), oldest first. The limit is
     // written in (an Int): MySQL refuses a text value for LIMIT.
-    fn(state: String, name: String, n: Int) -> List[queue.Stored]! {
+    fn(state: queue.State?, name: String, n: Int) -> List[queue.Stored]! {
       let rows = db.query(
         """
         select {COLUMNS} from binx_jobs
         where (? = '' or state = ?) and (? = '' or queue = ?)
         order by id limit {n}
         """,
-        [state, state, name, name],
+        [state_text(state), state_text(state), name, name],
       )?
       var out: List[queue.Stored] = []
       for r in rows {
-        out.push(stored_of(r))
+        out.push(stored_of(r)?)
       }
       out
     },
-    fn(id: Int, what: String) -> Bool! { change(db, hub, id, what) },
+    fn(id: Int, what: queue.Change) -> Bool! { change(db, hub, id, what) },
     // clear: a queue's jobs (or every queue's) in a state, or all but running
-    fn(name: String, state: String) -> Int! {
+    fn(name: String, state: queue.State?) -> Int! {
       db.exec(
         """
         delete from binx_jobs
         where (? = '' or queue = ?)
           and (case when ? = '' then state <> 'running' else state = ? end)
         """,
-        [name, name, state, state],
+        [name, name, state_text(state), state_text(state)],
       )
     },
     // counts: "queue/state" -> how many
@@ -574,8 +574,8 @@ private fn finish(db: mysql.Conn, j: queue.Job, f: queue.Finish) -> ! {
       unique_hold = case when ? in ('dead', 'cancelled') then null else unique_hold end
     where id = ? and state = 'running'
     """,
-    [f.state, f.error, f.result, queue.options_of(done), "{back}", f.state, "{f.retry_in_ms}",
-      f.state, f.state, "{j.id}"],
+    [f.state.text(), f.error, f.result, queue.options_of(done), "{back}", f.state.text(), "{f.retry_in_ms}",
+      f.state.text(), f.state.text(), "{j.id}"],
   )?
 }
 
@@ -584,8 +584,8 @@ type TextReply {
   value: String?
 }
 
-private fn change(db: mysql.Conn, hub: Channel[Ask], id: Int, what: String) -> Bool! {
-  if what == "retry" {
+private fn change(db: mysql.Conn, hub: Channel[Ask], id: Int, what: queue.Change) -> Bool! {
+  if what == queue.Retry {
     // Its unique key back, unless another job holds it now. MySQL can't
     // read the table it updates in one statement: two, in a transaction.
     let got: Channel[TextReply] = channel()
@@ -622,18 +622,16 @@ private fn change(db: mysql.Conn, hub: Channel[Ask], id: Int, what: String) -> B
       none -> return false
     }
   }
-  if what == "cancel" {
+  if what == queue.Cancel {
     let n = db.exec(
       "update binx_jobs set state = 'cancelled', finished_at = {NOW}, unique_hold = null where id = ? and state = 'ready'",
       ["{id}"],
     )?
     return n > 0
   }
-  if what == "delete" {
-    let n = db.exec("delete from binx_jobs where id = ? and state <> 'running'", ["{id}"])?
-    return n > 0
-  }
-  Invalid("queue: a job can be retried, cancelled or deleted, not {what}")
+  // Delete
+  let n = db.exec("delete from binx_jobs where id = ? and state <> 'running'", ["{id}"])?
+  n > 0
 }
 
 // ================================================================ waking workers in this program
@@ -682,5 +680,13 @@ private fn wake_hub(box: Channel[Ask]) {
         return
       }
     }
+  }
+}
+
+// A state as the database has it; `""` for any.
+private fn state_text(state: queue.State?) -> String {
+  match state {
+    some(s) -> s.text()
+    none -> ""
   }
 }

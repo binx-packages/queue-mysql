@@ -31,7 +31,7 @@ fn kind(e: Error) -> String {
 }
 
 // Waits up to 10 s for a job to reach `state`.
-fn reaches(s: queue.Store, id: Int, state: String) -> Bool! {
+fn reaches(s: queue.Store, id: Int, state: queue.State) -> Bool! {
   let until = time.now_ms() + 10_000
   while time.now_ms() < until {
     if (queue.find(s, id)? ?? panic("job {id} gone")).state == state {
@@ -113,7 +113,7 @@ fn test_a_worker_is_woken_when_a_job_is_pushed() -> ! {
   let r = queue.worker(s).handle("ok", fn(_j: queue.Job) -> ! {}).serve("woken", 1).poll_every(60_000).start()?
   time.sleep(200)
   let id = queue.push(s, queue.job("ok", "").on_queue("woken"))?
-  assert_eq(reaches(s, id, "done")?, true)
+  assert_eq(reaches(s, id, queue.Done)?, true)
   r.stop()
   closed(s)
 }
@@ -125,7 +125,7 @@ fn test_a_worker_finds_another_programs_jobs_on_its_timer() -> ! {
   let other = queue_mysql.on_mysql(URL)?
   let r = queue.worker(s).handle("ok", fn(_j: queue.Job) -> ! {}).serve("timer", 1).poll_every(100).start()?
   let id = queue.push(other, queue.job("ok", "").on_queue("timer"))?
-  assert_eq(reaches(s, id, "done")?, true)
+  assert_eq(reaches(s, id, queue.Done)?, true)
   r.stop()
   closed(s)
   closed(other)
@@ -152,7 +152,7 @@ fn test_looking_for_stuck_jobs_waits_for_nobody() -> ! {
     let _ = t.query("select id from binx_jobs where id = ? for update", ["{id}"])?
     let _ = rescue(60_000)?
   })?
-  assert_eq((queue.find(s, id)? ?? panic("gone")).state, "running")
+  assert_eq((queue.find(s, id)? ?? panic("gone")).state, queue.InProgress)
 
   let _ = db.exec("delete from binx_jobs where id = ?", ["{id}"])?
   db.close()
@@ -243,7 +243,7 @@ fn test_the_store_inside_your_transaction() -> ! {
     names.send("{shift("inside-list")? ?? "none"} {take("inside-list")?.len()}")
 
     // Still in the same transaction: nothing was committed by the store.
-    names.send(tx.status()?)
+    names.send(tx.status()?.text())
     Failed("roll it all back")
   }) catch ignored {}
 
@@ -351,21 +351,10 @@ fn test_a_retried_job_whose_key_is_held() -> ! {
   assert(second != first, "a new job once the first was cancelled")
 
   assert_eq(queue.retry(s, first)?, true)
-  assert_eq((queue.find(s, first)? ?? panic("gone")).state, "ready")
+  assert_eq((queue.find(s, first)? ?? panic("gone")).state, queue.Ready)
   // The key stays with the second: a third push gives the second.
   assert_eq(queue.push(s, queue.job("k", "3").on_queue("held-key").unique_by("held-key-1"))?, second)
-  assert_eq(queue.clear(s, "held-key", "")?, 2)
-  closed(s)
-}
-
-fn test_only_retry_cancel_and_delete() -> ! {
-  let s = queue_mysql.on_mysql(URL)?
-  let change = s.change
-  let got = match change(1, "archive") {
-    ok(b) -> "{b}"
-    err(e) -> e.message
-  }
-  assert_eq(got, "queue: a job can be retried, cancelled or deleted, not archive")
+  assert_eq(queue.clear(s, "held-key", none)?, 2)
   closed(s)
 }
 
@@ -408,7 +397,7 @@ fn test_a_retried_job_takes_its_key_back() -> ! {
   assert_eq(queue.cancel(s, id)?, true)
   assert_eq(queue.retry(s, id)?, true)
   assert_eq(queue.push(s, queue.job("k", "2").on_queue("free-key").unique_by("free-key-1"))?, id)
-  assert_eq(queue.clear(s, "free-key", "")?, 1)
+  assert_eq(queue.clear(s, "free-key", none)?, 1)
   closed(s)
 }
 

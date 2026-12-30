@@ -3,7 +3,7 @@
   "license": "Apache-2.0",
   "dependencies": {
     "mysql": "github.com/binx-packages/mysql@0.2.0",
-    "queue": "github.com/binx-packages/queue@0.3.0"
+    "queue": "github.com/binx-packages/queue@0.3.2"
   },
   "permissions": {
     "mysql": [

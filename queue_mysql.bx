@@ -557,6 +557,8 @@ private fn id_list(ids: List[Int]) -> String {
   parts.join(", ")
 }
 
+// Only for the attempt that it's about: a job taken from a slow worker and given
+// to another isn't the first one's to end any more.
 private fn finish(db: mysql.Conn, j: queue.Job, f: queue.Finish) -> ! {
   let back = if f.counted { 0 } else { 1 }
   var done = j
@@ -572,10 +574,10 @@ private fn finish(db: mysql.Conn, j: queue.Job, f: queue.Finish) -> ! {
       run_at = case when ? = 'ready' then {NOW} + cast(? as signed) else run_at end,
       finished_at = case when ? = 'ready' then null else {NOW} end,
       unique_hold = case when ? in ('dead', 'cancelled') then null else unique_hold end
-    where id = ? and state = 'running'
+    where id = ? and state = 'running' and attempt = ?
     """,
     [f.state.text(), f.error, f.result, queue.options_of(done), "{back}", f.state.text(), "{f.retry_in_ms}",
-      f.state.text(), f.state.text(), "{j.id}"],
+      f.state.text(), f.state.text(), "{j.id}", "{j.attempt}"],
   )?
 }
 

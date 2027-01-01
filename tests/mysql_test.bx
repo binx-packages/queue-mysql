@@ -45,17 +45,22 @@ fn reaches(s: queue.Store, id: Int, state: queue.State) -> Bool! {
 // ================================================================ every store's checks
 
 /*
-  On a pool, then on one connection that isn't a pool. One after the
-  other, in one test: rescue takes back every stuck job of the table, so
-  two checks at once would rescue each other's.
+  On a pool, then on one connection that isn't a pool. In a database of their
+  own, and one after the other, in one test: rescue takes back every stuck job
+  of the table, so two checks at once would rescue each other's.
 */
 fn test_the_mysql_store() -> ! {
-  let s = queue_mysql.on_mysql(URL)?
+  let root = mysql.connect(ROOT)?
+  let _ = root.run("create database checks; grant all on checks.* to 'binx'@'%'")?
+  root.close()
+
+  let url = URL.replace("/shop?", "/checks?")
+  let s = queue_mysql.on_mysql(url)?
   assert_eq(s.name, "mysql")
   queue.check_store(s)?
   closed(s)
 
-  let db = mysql.connect(URL)?
+  let db = mysql.connect(url)?
   queue_mysql.install(db)?
   queue.check_store(queue_mysql.store(db))?
   db.close()
@@ -422,4 +427,23 @@ fn test_waiting_workers_stop_alone_and_with_the_store() -> ! {
   let db = mysql.connect(URL)?
   let _ = db.exec("delete from binx_jobs where queue = 'wake-b'", [])?
   db.close()
+}
+
+// What a limit, a batch or a lock kept stayed in the table when its time was
+// over.
+fn test_values_whose_time_is_over_are_removed() -> ! {
+  let s = queue_mysql.on_mysql(URL)?
+  let c = s.coord ?? panic("no coord")
+  let _ = c.add("gone/over", 1, 1)?
+  let _ = c.append("gone/over too", "a", 1)?
+  let _ = c.lock("gone/kept", 60_000)?
+  c.set("gone/for good", "x", 0)?
+  time.sleep(50)
+  let _ = s.prune(86_400_000)?
+
+  let db = mysql.connect(URL)?
+  let left = db.query("select k from binx_queue_kv where k like 'gone/%' order by k", [])?
+  assert_eq(left.map(fn(r) => r.string("k") ?? ""), ["gone/for good", "gone/kept"])
+  db.close()
+  closed(s)
 }

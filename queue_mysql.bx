@@ -196,6 +196,9 @@ let EXPIRES = "case when cast(? as signed) > 0 then {NOW} + cast(? as signed) en
 // it (MySQL sets the columns in order: expires_at must come last).
 let EXPIRED = "(expires_at is not null and expires_at <= {NOW})"
 
+// Whether a job's unique key isn't held for a time (`unique_for`) that goes on.
+let HOLD_OVER = "(hold_until is null or hold_until <= {NOW})"
+
 // ================================================================ the store's functions
 
 private fn mysql_store(db: mysql.Conn) -> queue.Store {
@@ -396,8 +399,8 @@ private fn mysql_store(db: mysql.Conn) -> queue.Store {
         """
         update binx_jobs force index (primary) set
           state = case when attempt >= max_attempts then 'dead' else 'ready' end,
-          finished_at = case when attempt >= max_attempts then {NOW} end,
-          unique_hold = case when attempt >= max_attempts then null else unique_hold end,
+          finished_at = null,
+          unique_hold = case when attempt >= max_attempts and {HOLD_OVER} then null else unique_hold end,
           run_at = {NOW},
           last_error = 'its worker stopped while running it'
         where id in ({id_list(ids)}) and {stuck}
@@ -405,9 +408,11 @@ private fn mysql_store(db: mysql.Conn) -> queue.Store {
         ["{grace}"],
       )
     },
-    // prune: finished jobs older than ms
+    // prune: finished jobs older than ms (one whose `unique_for` isn't over
+    // stays, as it holds the key), and locks and counters whose time is over
     fn(ms: Int) -> Int! {
-      let old = "state in ('done', 'cancelled') and finished_at < {NOW} - cast(? as signed)"
+      forget_old(db)?
+      let old = "state in ('done', 'cancelled') and finished_at < {NOW} - cast(? as signed) and (unique_hold is null or {HOLD_OVER})"
       var gone = 0
       while true {
         let ids = ids_of(db.query("select id from binx_jobs where {old} limit {PRUNED}", ["{ms}"])?)
@@ -431,6 +436,7 @@ private fn mysql_store(db: mysql.Conn) -> queue.Store {
     },
     c,
     fn() { hub.send(Stop) },
+    fn() -> List[queue.Job]! { lost(db) },
   )
 }
 
@@ -531,6 +537,30 @@ private fn claim(db: mysql.Conn, name: String, n: Int) -> List[queue.Job]! {
   jobs
 }
 
+/*
+  Jobs that the rescue found dead have no end yet: given here, they get one. Found
+  first, without locks, then taken one by one, by their ids: of two workers that
+  look at the same moment, one gets each.
+*/
+private fn lost(db: mysql.Conn) -> List[queue.Job]! {
+  var jobs: List[queue.Job] = []
+  for r in db.query("select {COLUMNS} from binx_jobs where state = 'dead' and finished_at is null", [])? {
+    let job = job_of(r)
+    if db.exec("update binx_jobs set finished_at = {NOW} where id = ? and state = 'dead' and finished_at is null", ["{job.id}"])? > 0 {
+      jobs.push(job)
+    }
+  }
+  jobs
+}
+
+// Removes the values whose time is over, found first without locks. One that was
+// taken again meanwhile stays.
+private fn forget_old(db: mysql.Conn) -> ! {
+  for r in db.query("select k from binx_queue_kv where expires_at <= {NOW}", [])? {
+    let _ = db.exec("delete from binx_queue_kv where k = ? and expires_at <= {NOW}", [r.string("k") ?? ""])?
+  }
+}
+
 // The ids a query found.
 private fn ids_of(rows: List[mysql.Row]) -> List[Int] {
   var ids: List[Int] = []
@@ -573,7 +603,7 @@ private fn finish(db: mysql.Conn, j: queue.Job, f: queue.Finish) -> ! {
       attempt = attempt - cast(? as signed),
       run_at = case when ? = 'ready' then {NOW} + cast(? as signed) else run_at end,
       finished_at = case when ? = 'ready' then null else {NOW} end,
-      unique_hold = case when ? in ('dead', 'cancelled') then null else unique_hold end
+      unique_hold = case when ? in ('dead', 'cancelled') and {HOLD_OVER} then null else unique_hold end
     where id = ? and state = 'running' and attempt = ?
     """,
     [f.state.text(), f.error, f.result, queue.options_of(done), "{back}", f.state.text(), "{f.retry_in_ms}",
@@ -603,7 +633,7 @@ private fn change(db: mysql.Conn, hub: Channel[Ask], id: Int, what: queue.Change
       var hold: String? = none
       match rows[0].string("unique_key") {
         some(key) -> {
-          if t.query("select id from binx_jobs where unique_hold = ?", [key])?.len() == 0 {
+          if t.query("select id from binx_jobs where unique_hold = ? and id <> ?", [key, "{id}"])?.len() == 0 {
             hold = key
           }
         }
@@ -626,7 +656,11 @@ private fn change(db: mysql.Conn, hub: Channel[Ask], id: Int, what: queue.Change
   }
   if what == queue.Cancel {
     let n = db.exec(
-      "update binx_jobs set state = 'cancelled', finished_at = {NOW}, unique_hold = null where id = ? and state = 'ready'",
+      """
+      update binx_jobs set state = 'cancelled', finished_at = {NOW},
+        unique_hold = case when {HOLD_OVER} then null else unique_hold end
+      where id = ? and state = 'ready'
+      """,
       ["{id}"],
     )?
     return n > 0

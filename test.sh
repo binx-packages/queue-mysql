@@ -39,4 +39,4 @@ until docker exec "$name" sh -c 'command -v mysql >/dev/null && c=mysql || c=mar
   sleep 0.5
 done
 
-binx test --coverage --min 100 "$@"
+binx test --coverage --min 100 --timeout 60 "$@"
